@@ -6,9 +6,16 @@
 
 A live US equities paper-trading bot for predicted.gg, sized for the race metric
 annualized MPPM(gamma=10): low-volatility diversified momentum across ~10 liquid
-names, inverse-vol weights, 9% per-name cap, gross exposure scaled by the
-broad-market regime (55% risk-on / 40% mixed / 20% defensive), intraday
-drawdown cuts, long-only and unleveraged. `PREDICTED.json` binds the entry to
+names, inverse-vol weights, 9% per-name cap (60% gross hard cap), gross
+exposure scaled by the broad-market regime (55% risk-on / 40% mixed / 20%
+defensive), long-only and unleveraged. Rebalancing uses a volatility-scaled
+no-trade band (wider for high-vol names, whose target weights jitter most;
+full exits always bypass it) to cut churn. Intraday drawdown de-risks in
+steps: trim to 75% past 0.6%, halve past 1.2%, flatten and halt new buys
+for the day past 1.8%. Execution starts 5 minutes after the open, opens no
+new buys in the last 20 minutes before the close (early-close aware), and
+retries transient order failures with backoff under the same
+`client_order_id` idempotency key. `PREDICTED.json` binds the entry to
 its fresh predicted.gg agent by signed order receipt; every race order is
 tagged `mf1.<commit8>.<n>`.
 

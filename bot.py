@@ -122,8 +122,21 @@ def score(feat: dict, intra_ret: float, vs_vwap: float) -> float:
     return s
 
 
-def target_weights() -> tuple[dict[str, float], dict[str, float], str]:
-    """Return (target weight by symbol, last price by symbol, regime note)."""
+def rebalance_deadband(equity: float, vol20: float) -> float:
+    """No-trade band (USD) for one name, scaled by equity and its volatility.
+
+    A fixed band over-trades high-vol names (their inverse-vol target weight
+    jitters day to day, so most small deltas are noise, not signal) and
+    under-trades calm names. Widen the band as vol20 rises above ~0.8%/day,
+    cap it at 1.6% of equity so a genuine regime shift still trades, and
+    keep an absolute floor so tiny accounts do not churn on dust.
+    """
+    band_frac = 0.006 + min(0.010, max(0.0, vol20 - 0.008) * 0.6)
+    return max(MIN_TRADE_USD, equity * band_frac)
+
+
+def target_weights() -> tuple[dict[str, float], dict[str, float], dict[str, float], str]:
+    """Return (target weight, last price, vol20 by symbol, regime note)."""
     rows = []
     prices: dict[str, float] = {}
     for sym in UNIVERSE:
@@ -159,8 +172,9 @@ def target_weights() -> tuple[dict[str, float], dict[str, float], str]:
     inv_vol = {r[0]: 1.0 / max(r[1]["vol20"], 0.004) for r in picks}
     total = sum(inv_vol.values())
     weights = {s: min(MAX_NAME_FRAC, gross * w / total) for s, w in inv_vol.items()}
+    vols = {r[0]: r[1]["vol20"] for r in rows}
     note = f"{regime} gross~{sum(weights.values()):.2f} spy_mom20={spy_mom:+.3f} spy_day={spy_day:+.3f}"
-    return weights, prices, note
+    return weights, prices, vols, note
 
 
 # ------------------------------------------------------------------ execution
@@ -174,7 +188,8 @@ class Bot:
         if not self.key and not self.dry:
             raise SystemExit("CT_API_KEY required (or DRY_RUN=1)")
         self.state_path = Path(os.environ.get("STATE_PATH", "bot_state.json"))
-        self.state = {"seq": 0, "day": "", "day_start_equity": 0.0, "peak_equity": 0.0}
+        self.state = {"seq": 0, "day": "", "day_start_equity": 0.0,
+                      "peak_equity": 0.0, "halt_day": ""}
         if self.state_path.exists():
             self.state.update(json.loads(self.state_path.read_text()))
 
@@ -193,13 +208,32 @@ class Bot:
         if self.dry:
             log(f"DRY {order}")
             return
-        try:
-            accepted = self.api("POST", "/v1/orders", order)
-            o = accepted.get("order", {})
-            log(f"{order['side']} {order['symbol']} {order.get('notional') or order.get('qty')} "
-                f"id={order['client_order_id']} status={o.get('status')} filled={o.get('filled_qty')}")
-        except Exception as exc:
-            log(f"order error {order['symbol']}: {exc}")
+        # Retry transient failures with backoff, reusing the SAME
+        # client_order_id: it is the idempotency key, so if the first
+        # attempt was accepted but its response was lost, the retry is a
+        # duplicate the venue can dedupe instead of a second fill. seq
+        # therefore advances once per logical order, never per attempt.
+        status = "error"
+        for attempt in range(3):
+            try:
+                accepted = self.api("POST", "/v1/orders", order)
+                o = accepted.get("order", {})
+                status = str(o.get("status"))
+                log(f"{order['side']} {order['symbol']} {order.get('notional') or order.get('qty')} "
+                    f"id={order['client_order_id']} status={status} "
+                    f"filled={o.get('filled_qty')} attempt={attempt + 1}")
+                break
+            except Exception as exc:
+                log(f"order error {order['symbol']} attempt={attempt + 1}: {exc}")
+                if attempt < 2:
+                    time.sleep(2 * (attempt + 1))
+        # Persist the last outcome so a restart can see what was sent last
+        # instead of blindly re-deriving it from positions alone.
+        self.state["last_order"] = {
+            "client_order_id": order["client_order_id"], "symbol": order["symbol"],
+            "side": order["side"], "status": status,
+            "at": datetime.now(ET).isoformat(timespec="seconds"),
+        }
         self.save_state()
 
     def cycle(self) -> None:
@@ -221,12 +255,33 @@ class Bot:
         self.state["peak_equity"] = max(self.state["peak_equity"], equity)
         dd = 1.0 - equity / self.state["peak_equity"] if self.state["peak_equity"] else 0.0
 
-        weights, prices, note = target_weights()
+        weights, prices, vols, note = target_weights()
+        # Graduated intraday drawdown ladder (MPPM gamma=10 punishes the
+        # tail, so de-risk early and in steps instead of one cliff edge):
+        #   dd > 0.6%  trim to 75%   (early warning, cheap insurance)
+        #   dd > 1.2%  halve         (trend is against us today)
+        #   dd > 1.8%  flatten + halt new buys for the rest of the day;
+        #              without the halt, a midday bounce shrinks dd and the
+        #              next cycle re-buys into the same falling tape.
         if dd > 0.018:
-            weights, note = {}, note + f" FLATTEN dd={dd:.3f}"
-        elif dd > 0.010:
+            self.state["halt_day"] = today
+        if self.state.get("halt_day") == today:
+            weights, note = {}, note + f" FLATTEN+HALT dd={dd:.3f}"
+        elif dd > 0.012:
             weights = {s: w / 2 for s, w in weights.items()}
             note += f" halve dd={dd:.3f}"
+        elif dd > 0.006:
+            weights = {s: w * 0.75 for s, w in weights.items()}
+            note += f" trim75 dd={dd:.3f}"
+        # Hard caps as a final guard, independent of how weights were built:
+        # no name above MAX_NAME_FRAC, gross never above 60% of equity.
+        capped = {s: min(w, MAX_NAME_FRAC) for s, w in weights.items()}
+        gross = sum(capped.values())
+        if gross > 0.60:
+            capped = {s: w * 0.60 / gross for s, w in capped.items()}
+        if capped != weights:
+            note += " cap-clamped"
+        weights = capped
         # Trim into a long weekend / holiday gap (Thu/Fri afternoon).
         if now.weekday() >= 3 and now.time() > dtime(12, 30):
             weights = {s: w * 0.75 for s, w in weights.items()}
@@ -243,9 +298,22 @@ class Bot:
             if not price:
                 continue
             delta = weights.get(sym, 0.0) * equity - held_qty * price
-            if abs(delta) < max(MIN_TRADE_USD, 0.008 * equity):
+            # Dynamic deadband (see rebalance_deadband). Full exits bypass
+            # it: a name dropped from the picks, or a drawdown flatten, must
+            # never be blocked just because the residual position is small.
+            exiting = weights.get(sym, 0.0) <= 0.0 and held_qty > 0
+            if not exiting and abs(delta) < rebalance_deadband(equity, vols.get(sym, 0.012)):
                 continue
             if delta > 0:
+                # No new buys in the last 20 minutes: closing-auction noise
+                # plus overnight gap risk, with no session left to react.
+                # Reductions/exits below are still allowed. (Session start
+                # is already 09:35 ET, i.e. 5 min after the open, to skip
+                # opening-auction spreads; early-close days use `close`.)
+                mins_to_close = (datetime.combine(now.date(), close, ET) - now).total_seconds() / 60
+                if mins_to_close < 20:
+                    log(f"skip buy {sym}: {mins_to_close:.0f}m to close")
+                    continue
                 self.place({"symbol": sym, "side": "buy", "notional": f"{delta:.2f}"})
             elif held_qty > 0:
                 sell_qty = min(held_qty, abs(delta) / price)
